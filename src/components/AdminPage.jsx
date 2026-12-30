@@ -12,10 +12,14 @@ import {
   CheckCircle2,
   MapPin,
   X,
+  Database,
 } from 'lucide-react';
+import { signInWithEmailAndPassword, signOut, onAuthStateChanged } from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
 import { BRAND } from '../config/brand';
+import { auth, db, isFirebaseConfigured } from '../config/firebase';
 import { TOURS, TOUR_CATEGORIES, formatINR } from '../data/tours';
-import { DESTINATION_IMAGES } from '../data/images';
+import { getDestinationImage } from '../data/images';
 import {
   isAdminAuthenticated,
   setAdminAuthenticated,
@@ -31,14 +35,41 @@ export default function AdminPage({
   onBackToSite,
   showToast,
 }) {
-  const [authed, setAuthed] = useState(() => isAdminAuthenticated());
+  const [authed, setAuthed] = useState(() =>
+    isFirebaseConfigured ? false : isAdminAuthenticated()
+  );
+  const [email, setEmail] = useState('');
   const [passcode, setPasscode] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState('');
   const [activeTab, setActiveTab] = useState('pricing');
 
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
   const [drafts, setDrafts] = useState({});
+
+  React.useEffect(() => {
+    if (!isFirebaseConfigured || !auth || !db) return undefined;
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        setAuthed(false);
+        return;
+      }
+      try {
+        const snap = await getDoc(doc(db, 'admins', fbUser.uid));
+        if (snap.exists()) {
+          setAuthed(true);
+          setAuthError('');
+        } else {
+          setAuthed(false);
+          setAuthError('This account is not registered as an admin in Firestore (admins/{uid}).');
+        }
+      } catch {
+        setAuthed(false);
+      }
+    });
+    return () => unsub();
+  }, []);
 
   const stats = useMemo(() => countPricedTours(pricingMap, TOURS), [pricingMap]);
   const inquiries = useMemo(() => getAllBookingsForAdmin(), [activeTab, authed]);
@@ -55,8 +86,29 @@ export default function AdminPage({
     });
   }, [search, category]);
 
-  const handleLogin = (e) => {
+  const handleLogin = async (e) => {
     e.preventDefault();
+    setAuthError('');
+    if (isFirebaseConfigured && auth && db) {
+      setAuthLoading(true);
+      try {
+        const cred = await signInWithEmailAndPassword(auth, email.trim(), passcode);
+        const snap = await getDoc(doc(db, 'admins', cred.user.uid));
+        if (!snap.exists()) {
+          await signOut(auth);
+          setAuthError('Signed in, but this user does not have an admin entry in Firestore (admins/{uid}).');
+          return;
+        }
+        setAuthed(true);
+        showToast('Signed in to Cloud Firestore Admin');
+      } catch (err) {
+        setAuthError(err?.message || 'Admin sign-in failed.');
+      } finally {
+        setAuthLoading(false);
+      }
+      return;
+    }
+
     if (passcode === BRAND.adminPasscode) {
       setAdminAuthenticated(true);
       setAuthed(true);
@@ -67,8 +119,12 @@ export default function AdminPage({
     }
   };
 
-  const handleSignOut = () => {
-    setAdminAuthenticated(false);
+  const handleSignOut = async () => {
+    if (isFirebaseConfigured && auth) {
+      await signOut(auth);
+    } else {
+      setAdminAuthenticated(false);
+    }
     setAuthed(false);
     setPasscode('');
     showToast('Signed out of Admin portal');
@@ -80,9 +136,10 @@ export default function AdminPage({
     return saved !== null ? String(saved) : '';
   };
 
-  const handleSave = (tour) => {
+  const handleSave = async (tour) => {
     const val = getInputValue(tour.id).trim();
-    onSaveTourPrice(tour.id, val === '' ? null : Number(val));
+    const ok = await onSaveTourPrice(tour.id, val === '' ? null : Number(val));
+    if (!ok) return;
     setDrafts((prev) => {
       const next = { ...prev };
       delete next[tour.id];
@@ -95,8 +152,9 @@ export default function AdminPage({
     );
   };
 
-  const handleClear = (tour) => {
-    onSaveTourPrice(tour.id, null);
+  const handleClear = async (tour) => {
+    const ok = await onSaveTourPrice(tour.id, null);
+    if (!ok) return;
     setDrafts((prev) => {
       const next = { ...prev };
       delete next[tour.id];
@@ -105,13 +163,14 @@ export default function AdminPage({
     showToast(`Reset ${tour.title} to Contact for Price`);
   };
 
-  const handleResetEverything = () => {
+  const handleResetEverything = async () => {
     if (
       window.confirm(
         'Reset ALL tour prices back to blank ("Contact for Price")? This cannot be undone.'
       )
     ) {
-      onResetAllPrices();
+      const ok = await onResetAllPrices();
+      if (!ok) return;
       setDrafts({});
       showToast('All prices cleared — site now shows Contact for Price');
     }
@@ -144,44 +203,70 @@ export default function AdminPage({
               <strong>Contact for Price</strong>.
             </p>
 
-            <div className="demo-hint">
-              <span>
-                <strong>Demo passcode:</strong> {BRAND.adminPasscode}
-              </span>
-              <button
-                type="button"
-                className="btn btn-outline btn-sm"
-                onClick={() => {
-                  setPasscode(BRAND.adminPasscode);
-                  setAuthError('');
-                }}
-              >
-                Fill
-              </button>
-            </div>
+            {!isFirebaseConfigured && (
+              <div className="demo-hint">
+                <span>
+                  <strong>Local demo passcode:</strong> {BRAND.adminPasscode}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={() => {
+                    setPasscode(BRAND.adminPasscode);
+                    setAuthError('');
+                  }}
+                >
+                  Fill
+                </button>
+              </div>
+            )}
 
             {authError && <div className="alert-error">{authError}</div>}
 
             <form onSubmit={handleLogin}>
+              {isFirebaseConfigured && (
+                <div className="form-field">
+                  <label htmlFor="admin-email">Admin Email</label>
+                  <input
+                    id="admin-email"
+                    type="email"
+                    autoComplete="email"
+                    className="form-control"
+                    placeholder="admin@yourdomain.com"
+                    required
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                  />
+                </div>
+              )}
               <div className="form-field">
-                <label htmlFor="admin-pass">Admin Passcode</label>
+                <label htmlFor="admin-pass">
+                  {isFirebaseConfigured ? 'Admin Password' : 'Admin Passcode'}
+                </label>
                 <input
                   id="admin-pass"
                   type="password"
                   autoComplete="current-password"
                   className="form-control"
-                  placeholder="Enter passcode"
+                  placeholder={isFirebaseConfigured ? 'Enter password' : 'Enter passcode'}
                   required
                   value={passcode}
                   onChange={(e) => setPasscode(e.target.value)}
                 />
               </div>
-              <button type="submit" className="btn btn-primary btn-lg" style={{ width: '100%' }}>
-                Unlock Admin Dashboard
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="btn btn-primary btn-lg"
+                style={{ width: '100%' }}
+              >
+                {authLoading ? 'Signing in…' : 'Unlock Admin Dashboard'}
               </button>
             </form>
             <p style={{ fontSize: '0.74rem', color: 'var(--ink-muted)', textAlign: 'center', margin: '0.9rem 0 0' }}>
-              Change the demo passcode in <code>src/config/brand.js</code> or swap for real server auth before launch.
+              {isFirebaseConfigured
+                ? 'Protected by Firebase Auth & Firestore Security Rules (admins/{uid}).'
+                : 'Running in local browser mode until Firebase env vars are configured.'}
             </p>
           </div>
         </div>
@@ -203,6 +288,17 @@ export default function AdminPage({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
+            <span
+              className={`admin-status-chip ${isFirebaseConfigured ? 'priced' : 'unpriced'}`}
+              title={
+                isFirebaseConfigured
+                  ? 'Changes sync live to all visitors via Cloud Firestore'
+                  : 'Add VITE_FIREBASE_* env vars to enable shared cloud database'
+              }
+            >
+              <Database size={12} />{' '}
+              {isFirebaseConfigured ? 'Firestore Live Sync' : 'Local Browser Mode'}
+            </span>
             <button
               className="btn btn-outline btn-sm"
               style={{ color: 'var(--danger)' }}
@@ -299,7 +395,7 @@ export default function AdminPage({
                   <div className="admin-single-row" key={tour.id}>
                     <div className="admin-tour-head-left">
                       <img
-                        src={DESTINATION_IMAGES[tour.imageKey] || `/images/${tour.imageKey}.jpg`}
+                        src={getDestinationImage(tour.imageKey)}
                         alt={tour.title}
                       />
                       <div>
@@ -394,7 +490,7 @@ export default function AdminPage({
               inquiries.map((inq) => (
                 <div className="trip-card" key={inq.id}>
                   <img
-                    src={DESTINATION_IMAGES[inq.imageKey] || `/images/${inq.imageKey}.jpg`}
+                    src={getDestinationImage(inq.imageKey)}
                     alt={inq.tourTitle}
                   />
                   <div>

@@ -1,6 +1,6 @@
 import React from 'react';
 import { X, Calendar, Clock, Utensils, Lightbulb, Sparkles, ArrowRight } from 'lucide-react';
-import { DESTINATION_IMAGES } from '../data/images';
+import { getDestinationImage } from '../data/images';
 
 export default function DestinationGuideModal({
   destination,
@@ -22,7 +22,7 @@ export default function DestinationGuideModal({
 
         <div className="modal-hero" style={{ height: '240px' }}>
           <img
-            src={DESTINATION_IMAGES[destination.imageKey] || `/images/${destination.imageKey}.jpg`}
+            src={getDestinationImage(destination.imageKey)}
             alt={destination.name}
           />
           <div className="modal-hero-scrim">

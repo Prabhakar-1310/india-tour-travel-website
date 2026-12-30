@@ -1,7 +1,7 @@
 import React from 'react';
 import { Heart, Clock, Star, MapPin, Plane, Train, Car, PhoneCall } from 'lucide-react';
 import { getTourPrice, formatINR } from '../data/tours';
-import { DESTINATION_IMAGES } from '../data/images';
+import { getDestinationImage } from '../data/images';
 
 function modeIcon(mode = '') {
   const m = mode.toLowerCase();
@@ -18,7 +18,7 @@ export default function TourCard({
   onSelectTour,
 }) {
   const price = getTourPrice(tour, pricingMap);
-  const imageSrc = DESTINATION_IMAGES[tour.imageKey] || `/images/${tour.imageKey}.jpg`;
+  const imageSrc = getDestinationImage(tour.imageKey);
 
   return (
     <article className="tour-card">

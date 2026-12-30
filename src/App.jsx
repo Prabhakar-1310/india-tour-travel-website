@@ -20,12 +20,14 @@ import Footer from './components/Footer';
 
 import { TOURS, TOUR_CATEGORIES, getTourPrice } from './data/tours';
 import { DESTINATIONS } from './data/destinations';
-import { DESTINATION_IMAGES } from './data/images';
+import { getDestinationImage } from './data/images';
 import {
   getAllPrices,
-  setTourPrice,
+  subscribeToPrices,
+  saveTourPrice,
   clearAllPrices,
 } from './utils/pricing';
+import { isFirebaseConfigured } from './config/firebase';
 import {
   getCurrentUser,
   registerUser,
@@ -92,6 +94,16 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
+  useEffect(() => {
+    const unsub = subscribeToPrices(
+      (map) => setPricingMap(map),
+      () => {
+        showToast('Could not sync live prices right now.');
+      }
+    );
+    return () => unsub();
+  }, []);
+
   const showToast = (msg) => {
     setToast(msg);
     window.clearTimeout(window.__safarlyToast);
@@ -112,12 +124,26 @@ export default function App() {
     window.scrollTo({ top: 0 });
   };
 
-  const handleSaveTourPrice = (tourId, amount) => {
-    setPricingMap(setTourPrice(tourId, amount));
+  const handleSaveTourPrice = async (tourId, amount) => {
+    try {
+      const next = await saveTourPrice(tourId, amount);
+      if (next !== null) setPricingMap(next);
+      return true;
+    } catch (err) {
+      showToast(err?.message || 'Permission denied while saving price.');
+      return false;
+    }
   };
 
-  const handleResetAllPrices = () => {
-    setPricingMap(clearAllPrices());
+  const handleResetAllPrices = async () => {
+    try {
+      const next = await clearAllPrices(TOURS.map((t) => t.id));
+      if (next !== null) setPricingMap(next);
+      return true;
+    } catch (err) {
+      showToast(err?.message || 'Could not clear live prices.');
+      return false;
+    }
   };
 
   const handleNavigate = (sectionId) => {
@@ -389,7 +415,7 @@ export default function App() {
               >
                 <div className="dest-img-wrap">
                   <img
-                    src={DESTINATION_IMAGES[dest.imageKey] || `/images/${dest.imageKey}.jpg`}
+                    src={getDestinationImage(dest.imageKey)}
                     alt={dest.name}
                     loading="lazy"
                   />

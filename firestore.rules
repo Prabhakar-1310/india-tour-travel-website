@@ -1,0 +1,289 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: tourPrices
+    // Document ID: {tourId} (slug matching tour ID, e.g. 'golden-triangle-delhi-agra-mathura-jaipur')
+    // Access: Public read (explicitly required so unauthenticated visitors see live pricing).
+    //         Create/update/delete restricted to authenticated admins.
+    // Note: Avoid storing a personal admin email in `updatedBy` before broad launch, since
+    //       this collection is intentionally publicly readable; prefer UID or role label.
+    // Fields:
+    //   - price: int (required, > 0 and <= 10000000) - Comfort (3-star) base price per person in INR
+    //   - updatedAt: timestamp (required, recent / serverTimestamp) - Last price update time
+    //   - updatedBy: string (required, 1..120 chars) - Admin identifier who updated the price
+    //
+    // Collection: admins
+    // Document ID: {uid} (Firebase Auth UID of the administrator)
+    // Access: Presence of document grants admin privileges.
+    //         Users may read ONLY their own admin document.
+    //         All client writes (create, update, delete) are denied; manage via
+    //         Firebase Console or Admin SDK only.
+    //
+    // Collection: quoteRequests
+    // Document ID: {requestId} (auto-generated or client reference ID)
+    // Access: Create by authenticated owner only.
+    //         Read by owner or admin only (contains PII: userName, userEmail, notes).
+    //         Update restricted to `status` field only:
+    //           - Owner: 'Confirmed Request' -> 'Cancelled'
+    //           - Admin: any valid status in ['Confirmed Request', 'Contacted', 'Quoted', 'Cancelled']
+    //         Delete denied for all clients.
+    // Fields:
+    //   - tourId: string (required, immutable, 1..80 chars)
+    //   - tourTitle: string (required, immutable, 1..160 chars)
+    //   - imageKey: string (required, immutable, 1..60 chars)
+    //   - duration: string (required, immutable, 1..60 chars)
+    //   - baseCityName: string (required, immutable, 1..80 chars)
+    //   - transportMode: string (required, immutable, 1..80 chars)
+    //   - travelDate: string (required, immutable, YYYY-MM-DD, 10 chars)
+    //   - travelers: int (required, immutable, 1..30)
+    //   - tierLabel: string (required, immutable, 1..80 chars)
+    //   - totalPrice: int or null (required, immutable, null or 1..1000000000)
+    //   - notes: string (optional, immutable, 0..1000 chars)
+    //   - userId: string (required, immutable, must equal request.auth.uid on create, 1..128 chars)
+    //   - userName: string (required, immutable, 1..100 chars)
+    //   - userEmail: string (required, immutable, valid email, 5..160 chars, matches auth token email when present)
+    //   - status: string (required, 'Confirmed Request' on create; enum on update)
+    //   - createdAt: timestamp (required, immutable, recent / serverTimestamp on create)
+    //
+    // All other paths: denied by default.
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwnerByUserId() {
+      return isAuthenticated() && resource.data.userId == request.auth.uid;
+    }
+
+    // Trusted authority source: presence of admins/{uid} managed only via Admin SDK / Console
+    function isAdmin() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isNonEmptyString(value, maxLen) {
+      return value is string && value.size() >= 1 && value.size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 5 &&
+        email.size() <= 160 &&
+        email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function matchesAuthEmail(email) {
+      return !('email' in request.auth.token) ||
+        !(request.auth.token.email is string) ||
+        request.auth.token.email.size() == 0 ||
+        email.lower() == request.auth.token.email.lower();
+    }
+
+    // Validates YYYY-MM-DD format only (month 01-12, day 01-31); not calendar day legality (e.g. Feb 31)
+    function isValidTravelDate(dateStr) {
+      return dateStr is string &&
+        dateStr.size() == 10 &&
+        dateStr.matches('^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$');
+    }
+
+    // Compatible with serverTimestamp() (equals request.time) and guards against backdating/future-dating
+    function isRecent(time) {
+      return time is timestamp &&
+        time > request.time - duration.value(5, 'm') &&
+        time <= request.time;
+    }
+
+    function isValidTourId(tourId) {
+      return tourId is string &&
+        tourId.size() >= 1 &&
+        tourId.size() <= 100 &&
+        tourId.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    // ===============================================================
+    // Domain Validators (invoked in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidTourPrice(data) {
+      return hasOnlyAllowedFields(data, ['price', 'updatedAt', 'updatedBy']) &&
+        hasRequiredFields(data, ['price', 'updatedAt', 'updatedBy']) &&
+        data.price is int &&
+        data.price > 0 &&
+        data.price <= 10000000 &&
+        data.updatedAt is timestamp &&
+        isNonEmptyString(data.updatedBy, 120);
+    }
+
+    function isValidQuoteStatus(status) {
+      return status in ['Confirmed Request', 'Contacted', 'Quoted', 'Cancelled'];
+    }
+
+    function isValidQuoteRequest(data) {
+      let allFields = [
+        'tourId',
+        'tourTitle',
+        'imageKey',
+        'duration',
+        'baseCityName',
+        'transportMode',
+        'travelDate',
+        'travelers',
+        'tierLabel',
+        'totalPrice',
+        'notes',
+        'userId',
+        'userName',
+        'userEmail',
+        'status',
+        'createdAt'
+      ];
+      let requiredFields = [
+        'tourId',
+        'tourTitle',
+        'imageKey',
+        'duration',
+        'baseCityName',
+        'transportMode',
+        'travelDate',
+        'travelers',
+        'tierLabel',
+        'totalPrice',
+        'userId',
+        'userName',
+        'userEmail',
+        'status',
+        'createdAt'
+      ];
+
+      return hasOnlyAllowedFields(data, allFields) &&
+        hasRequiredFields(data, requiredFields) &&
+        isNonEmptyString(data.tourId, 80) &&
+        isNonEmptyString(data.tourTitle, 160) &&
+        isNonEmptyString(data.imageKey, 60) &&
+        isNonEmptyString(data.duration, 60) &&
+        isNonEmptyString(data.baseCityName, 80) &&
+        isNonEmptyString(data.transportMode, 80) &&
+        isValidTravelDate(data.travelDate) &&
+        data.travelers is int &&
+        data.travelers >= 1 &&
+        data.travelers <= 30 &&
+        isNonEmptyString(data.tierLabel, 80) &&
+        (data.totalPrice == null ||
+          (data.totalPrice is int && data.totalPrice > 0 && data.totalPrice <= 1000000000)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+        isNonEmptyString(data.userId, 128) &&
+        isNonEmptyString(data.userName, 100) &&
+        isValidEmail(data.userEmail) &&
+        isValidQuoteStatus(data.status) &&
+        data.createdAt is timestamp;
+    }
+
+    function isOnlyStatusChanged() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']);
+    }
+
+    function isValidOwnerStatusTransition() {
+      return resource.data.status == 'Confirmed Request' &&
+        request.resource.data.status == 'Cancelled';
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Live tour pricing catalog — intentionally public read for website visitors.
+    // Supports real-time onSnapshot(collection(db, 'tourPrices')).
+    match /tourPrices/{tourId} {
+      allow read: if true;
+      allow create: if isAdmin() &&
+        isValidTourId(tourId) &&
+        isValidTourPrice(request.resource.data) &&
+        isRecent(request.resource.data.updatedAt);
+      allow update: if isAdmin() &&
+        isValidTourId(tourId) &&
+        isValidTourPrice(request.resource.data) &&
+        isRecent(request.resource.data.updatedAt);
+      allow delete: if isAdmin();
+    }
+
+    // Admin allowlist — users can only check their own admin document.
+    // All client writes denied to prevent privilege escalation / self-promotion.
+    match /admins/{uid} {
+      allow read: if isOwner(uid);
+      allow write: if false;
+    }
+
+    // Customer trip & quote requests — contains PII (userName, userEmail, notes).
+    // Supports owner queries via where('userId', '==', auth.uid) and admin full listing.
+    match /quoteRequests/{requestId} {
+      allow read: if isAuthenticated() &&
+        (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if isAuthenticated() &&
+        isValidQuoteRequest(request.resource.data) &&
+        request.resource.data.userId == request.auth.uid &&
+        matchesAuthEmail(request.resource.data.userEmail) &&
+        request.resource.data.status == 'Confirmed Request' &&
+        isRecent(request.resource.data.createdAt);
+
+      allow update: if isAuthenticated() &&
+        isValidQuoteRequest(request.resource.data) &&
+        isOnlyStatusChanged() &&
+        areImmutableFieldsUnchanged([
+          'tourId',
+          'tourTitle',
+          'imageKey',
+          'duration',
+          'baseCityName',
+          'transportMode',
+          'travelDate',
+          'travelers',
+          'tierLabel',
+          'totalPrice',
+          'notes',
+          'userId',
+          'userName',
+          'userEmail',
+          'createdAt'
+        ]) &&
+        (
+          (isDocOwnerByUserId() && isValidOwnerStatusTransition()) ||
+          (isAdmin() && isValidQuoteStatus(request.resource.data.status))
+        );
+
+      allow delete: if false;
+    }
+
+    // Default deny catch-all for all other collections and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

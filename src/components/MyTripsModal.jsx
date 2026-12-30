@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { X, Calendar, MapPin, Trash2, Heart } from 'lucide-react';
 import { formatINR } from '../data/tours';
-import { DESTINATION_IMAGES } from '../data/images';
+import { getDestinationImage } from '../data/images';
 
 export default function MyTripsModal({
   initialTab = 'bookings',
@@ -78,7 +78,7 @@ export default function MyTripsModal({
               bookings.map((bk) => (
                 <div className="trip-card" key={bk.id}>
                   <img
-                    src={DESTINATION_IMAGES[bk.imageKey] || `/images/${bk.imageKey}.jpg`}
+                    src={getDestinationImage(bk.imageKey)}
                     alt={bk.tourTitle}
                   />
                   <div>
@@ -135,7 +135,7 @@ export default function MyTripsModal({
               savedTours.map((tour) => (
                 <div className="trip-card" key={tour.id}>
                   <img
-                    src={DESTINATION_IMAGES[tour.imageKey] || `/images/${tour.imageKey}.jpg`}
+                    src={getDestinationImage(tour.imageKey)}
                     alt={tour.title}
                   />
                   <div>

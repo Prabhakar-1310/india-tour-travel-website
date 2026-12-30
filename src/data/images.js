@@ -1,24 +1,31 @@
 // Local high-resolution landmark photography manifest (Wikimedia Commons)
+// Uses Vite BASE_URL so images resolve cleanly on both localhost and GitHub Pages subpaths.
+const BASE = import.meta.env.BASE_URL || './';
+const img = (name) => `${BASE}images/${name}.jpg`;
+
 export const DESTINATION_IMAGES = {
-  "varanasi": "/images/varanasi.jpg",
-  "ayodhya": "/images/ayodhya.jpg",
-  "agra": "/images/agra.jpg",
-  "mathura": "/images/mathura.jpg",
-  "delhi": "/images/delhi.jpg",
-  "kerala": "/images/kerala.jpg",
-  "munnar": "/images/munnar.jpg",
-  "coorg": "/images/coorg.jpg",
-  "mysuru": "/images/mysuru.jpg",
-  "hampi": "/images/hampi.jpg",
-  "chikmagalur": "/images/chikmagalur.jpg",
-  "wayanad": "/images/wayanad.jpg",
-  "gokarna": "/images/gokarna.jpg",
-  "jaipur": "/images/jaipur.jpg",
-  "rishikesh": "/images/rishikesh.jpg",
-  "goa": "/images/goa.jpg",
-  "ladakh": "/images/ladakh.jpg",
-  "manali": "/images/manali.jpg",
-  "madurai": "/images/madurai.jpg",
-  "darjeeling": "/images/darjeeling.jpg",
-  "puri": "/images/puri.jpg"
+  varanasi: img('varanasi'),
+  ayodhya: img('ayodhya'),
+  agra: img('agra'),
+  mathura: img('mathura'),
+  delhi: img('delhi'),
+  kerala: img('kerala'),
+  munnar: img('munnar'),
+  coorg: img('coorg'),
+  mysuru: img('mysuru'),
+  hampi: img('hampi'),
+  chikmagalur: img('chikmagalur'),
+  wayanad: img('wayanad'),
+  gokarna: img('gokarna'),
+  jaipur: img('jaipur'),
+  rishikesh: img('rishikesh'),
+  goa: img('goa'),
+  ladakh: img('ladakh'),
+  manali: img('manali'),
+  madurai: img('madurai'),
+  darjeeling: img('darjeeling'),
+  puri: img('puri'),
 };
+
+export const getDestinationImage = (key) =>
+  DESTINATION_IMAGES[key] || img(key);

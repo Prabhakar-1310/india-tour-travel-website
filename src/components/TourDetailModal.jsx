@@ -15,7 +15,7 @@ import {
 import { BRAND } from '../config/brand';
 import { getTourPrice, formatINR } from '../data/tours';
 import { getDestinationById } from '../data/destinations';
-import { DESTINATION_IMAGES } from '../data/images';
+import { getDestinationImage } from '../data/images';
 
 const TIERS = [
   { id: 'comfort', label: 'Comfort (3★ Hotels)', multiplier: 1 },
@@ -93,7 +93,7 @@ export default function TourDetailModal({
 
         <div className="modal-hero">
           <img
-            src={DESTINATION_IMAGES[tour.imageKey] || `/images/${tour.imageKey}.jpg`}
+            src={getDestinationImage(tour.imageKey)}
             alt={tour.title}
           />
           <div className="modal-hero-scrim">

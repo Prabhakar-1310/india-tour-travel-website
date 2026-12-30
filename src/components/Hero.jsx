@@ -2,7 +2,7 @@ import React from 'react';
 import { Search, Compass, Sparkles } from 'lucide-react';
 import { BRAND } from '../config/brand';
 import { TOUR_CATEGORIES } from '../data/tours';
-import { DESTINATION_IMAGES } from '../data/images';
+import { DESTINATION_IMAGES, getDestinationImage } from '../data/images';
 
 export default function Hero({
   searchQuery,
@@ -16,7 +16,7 @@ export default function Hero({
   return (
     <section className="hero" id="top">
       <img
-        src={DESTINATION_IMAGES.varanasi || '/images/varanasi.jpg'}
+        src={DESTINATION_IMAGES.varanasi || getDestinationImage('varanasi')}
         alt="Sunrise over the sacred ghats of Varanasi along the Ganga"
         className="hero-bg"
       />
