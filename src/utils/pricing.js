@@ -1,32 +1,14 @@
 /**
- * Live Tour Pricing Store — Cloud Firestore (real-time) with localStorage fallback.
+ * Live Tour Pricing & Quote Store — Vercel Blob Cloud API (/api/prices, /api/quotes)
+ * with graceful localStorage fallback when running offline / plain local `vite dev`.
  *
- * When Firebase env vars (VITE_FIREBASE_*) are configured:
- *   - All visitors subscribe to `tourPrices/{tourId}` in real time via onSnapshot.
- *   - Admin writes require Firebase Authentication with an admin document at `admins/{uid}`.
- *
- * When Firebase is not yet configured:
- *   - Falls back cleanly to browser localStorage so the app stays usable immediately.
- *
- * Data shape:
- * {
- *   [tourId]: number // Comfort (3★) base price per person in INR
- * }
+ * When deployed on Vercel:
+ *   - Every visitor loads live prices from `/api/prices` (stored in private Vercel Blob in bom1 Mumbai).
+ *   - Admin passcode is verified server-side against `ADMIN_PASSCODE` env var.
+ *   - Quote requests are persisted in `/api/quotes` so all submissions show up in `#admin`.
  */
-import {
-  collection,
-  doc,
-  onSnapshot,
-  setDoc,
-  deleteDoc,
-  writeBatch,
-  serverTimestamp,
-} from 'firebase/firestore';
-import { db, auth, isFirebaseConfigured } from '../config/firebase';
-
 const PRICING_KEY = 'safarly_admin_pricing_v2';
-const ADMIN_SESSION_KEY = 'safarly_admin_session_v1';
-const COLLECTION_NAME = 'tourPrices';
+const ADMIN_SESSION_KEY = 'safarly_admin_passcode_session_v1';
 
 function readJSON(key, fallback) {
   try {
@@ -46,7 +28,6 @@ function writeJSON(key, value) {
 }
 
 export function getAllPrices() {
-  if (isFirebaseConfigured) return {};
   return readJSON(PRICING_KEY, {});
 }
 
@@ -56,54 +37,76 @@ export function getSavedTourPrice(pricingMap, tourId) {
 }
 
 /**
- * Subscribe to real-time tour price updates.
- * Returns an unsubscribe function.
+ * Fetch live prices from Vercel Cloud API.
+ * Returns { prices, mode: 'vercel-cloud' | 'local' }.
  */
-export function subscribeToPrices(onUpdate, onError) {
-  if (!isFirebaseConfigured || !db) {
-    onUpdate(readJSON(PRICING_KEY, {}));
-    return () => {};
-  }
-
-  return onSnapshot(
-    collection(db, COLLECTION_NAME),
-    (snapshot) => {
-      const next = {};
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data();
-        if (typeof data?.price === 'number' && Number.isFinite(data.price) && data.price > 0) {
-          next[docSnap.id] = data.price;
-        }
-      });
-      onUpdate(next);
-    },
-    (err) => {
-      if (onError) onError(err);
+export async function fetchLivePrices() {
+  try {
+    const res = await fetch('/api/prices', { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) throw new Error('Non-JSON response');
+    const data = await res.json();
+    if (data && data.prices && typeof data.prices === 'object') {
+      return { prices: data.prices, mode: data.mode || 'vercel-cloud' };
     }
-  );
+  } catch {
+    // Plain local vite dev (no serverless /api) falls back cleanly
+  }
+  return { prices: readJSON(PRICING_KEY, {}), mode: 'local' };
 }
 
 /**
- * Save or clear a tour's base price.
- * Returns the updated local map when running in localStorage mode;
- * in Firestore mode, onSnapshot updates all connected clients automatically.
+ * Verify admin passcode against Vercel server-side secret.
  */
-export async function saveTourPrice(tourId, amount) {
+export async function verifyAdminPasscode(passcode, demoPasscode = 'admin123') {
+  try {
+    const res = await fetch('/api/admin-verify', {
+      method: 'POST',
+      headers: { 'x-admin-passcode': passcode },
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      const data = await res.json();
+      if (res.ok && data?.ok) {
+        return { ok: true, mode: 'vercel-cloud' };
+      }
+      return { ok: false, error: data?.error || 'Incorrect admin passcode.', mode: 'vercel-cloud' };
+    }
+  } catch {
+    // fallback only when /api is unavailable locally
+  }
+  if (passcode === demoPasscode) {
+    return { ok: true, mode: 'local' };
+  }
+  return { ok: false, error: `Incorrect passcode. Local demo passcode is "${demoPasscode}".`, mode: 'local' };
+}
+
+/**
+ * Save or clear a tour's price (uses Vercel Cloud API when available).
+ */
+export async function saveTourPrice(tourId, amount, { mode = 'local', passcode = '' } = {}) {
   const numeric = Number(amount);
   const valid = amount !== null && amount !== '' && Number.isFinite(numeric) && numeric > 0;
 
-  if (isFirebaseConfigured && db) {
-    const ref = doc(db, COLLECTION_NAME, tourId);
-    if (!valid) {
-      await deleteDoc(ref);
-    } else {
-      await setDoc(ref, {
-        price: Math.round(numeric),
-        updatedAt: serverTimestamp(),
-        updatedBy: auth?.currentUser?.uid || 'admin',
-      });
+  if (mode === 'vercel-cloud') {
+    const res = await fetch('/api/prices', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-admin-passcode': passcode,
+      },
+      body: JSON.stringify(
+        valid
+          ? { action: 'set', tourId, price: Math.round(numeric) }
+          : { action: 'clear', tourId }
+      ),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || 'Failed to save price to cloud storage.');
     }
-    return null; // onSnapshot will deliver fresh state
+    return data.prices;
   }
 
   const all = readJSON(PRICING_KEY, {});
@@ -117,18 +120,54 @@ export async function saveTourPrice(tourId, amount) {
   return next;
 }
 
-export async function clearAllPrices(tourIds = []) {
-  if (isFirebaseConfigured && db) {
-    const batch = writeBatch(db);
-    tourIds.forEach((id) => {
-      batch.delete(doc(db, COLLECTION_NAME, id));
+export async function clearAllPrices({ mode = 'local', passcode = '' } = {}) {
+  if (mode === 'vercel-cloud') {
+    const res = await fetch('/api/prices', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-admin-passcode': passcode,
+      },
+      body: JSON.stringify({ action: 'clearAll' }),
     });
-    await batch.commit();
-    return null;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || 'Failed to clear cloud prices.');
+    }
+    return data.prices;
   }
 
   localStorage.removeItem(PRICING_KEY);
   return {};
+}
+
+export async function submitQuoteToCloud(record) {
+  try {
+    const res = await fetch('/api/quotes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(record),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.quote || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchCloudQuotes(passcode) {
+  try {
+    const res = await fetch('/api/quotes', {
+      headers: { 'x-admin-passcode': passcode },
+      cache: 'no-store',
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return Array.isArray(data?.quotes) ? data.quotes : null;
+  } catch {
+    return null;
+  }
 }
 
 export function countPricedTours(pricingMap, tours) {
@@ -141,10 +180,22 @@ export function countPricedTours(pricingMap, tours) {
   return { priced, total: tours.length };
 }
 
-export function isAdminAuthenticated() {
-  return readJSON(ADMIN_SESSION_KEY, false) === true;
+export function getSavedAdminPasscode() {
+  try {
+    return sessionStorage.getItem(ADMIN_SESSION_KEY) || '';
+  } catch {
+    return '';
+  }
 }
 
-export function setAdminAuthenticated(flag) {
-  writeJSON(ADMIN_SESSION_KEY, Boolean(flag));
+export function setSavedAdminPasscode(passcode) {
+  try {
+    if (passcode) {
+      sessionStorage.setItem(ADMIN_SESSION_KEY, passcode);
+    } else {
+      sessionStorage.removeItem(ADMIN_SESSION_KEY);
+    }
+  } catch {
+    // ignore
+  }
 }

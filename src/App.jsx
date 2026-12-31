@@ -23,11 +23,11 @@ import { DESTINATIONS } from './data/destinations';
 import { getDestinationImage } from './data/images';
 import {
   getAllPrices,
-  subscribeToPrices,
+  fetchLivePrices,
   saveTourPrice,
   clearAllPrices,
+  submitQuoteToCloud,
 } from './utils/pricing';
-import { isFirebaseConfigured } from './config/firebase';
 import {
   getCurrentUser,
   registerUser,
@@ -73,6 +73,7 @@ export default function App() {
   const [wishlist, setWishlist] = useState(() => getWishlist(getCurrentUser()?.id));
   const [bookings, setBookings] = useState(() => getBookings(getCurrentUser()?.id));
   const [pricingMap, setPricingMap] = useState(() => getAllPrices());
+  const [syncMode, setSyncMode] = useState('local');
   const [view, setView] = useState(() =>
     window.location.hash === '#admin' ? 'admin' : 'site'
   );
@@ -94,14 +95,14 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
+  const loadPrices = async () => {
+    const res = await fetchLivePrices();
+    setPricingMap(res.prices);
+    setSyncMode(res.mode);
+  };
+
   useEffect(() => {
-    const unsub = subscribeToPrices(
-      (map) => setPricingMap(map),
-      () => {
-        showToast('Could not sync live prices right now.');
-      }
-    );
-    return () => unsub();
+    loadPrices();
   }, []);
 
   const showToast = (msg) => {
@@ -124,24 +125,24 @@ export default function App() {
     window.scrollTo({ top: 0 });
   };
 
-  const handleSaveTourPrice = async (tourId, amount) => {
+  const handleSaveTourPrice = async (tourId, amount, passcode) => {
     try {
-      const next = await saveTourPrice(tourId, amount);
+      const next = await saveTourPrice(tourId, amount, { mode: syncMode, passcode });
       if (next !== null) setPricingMap(next);
       return true;
     } catch (err) {
-      showToast(err?.message || 'Permission denied while saving price.');
+      showToast(err?.message || 'Could not save price.');
       return false;
     }
   };
 
-  const handleResetAllPrices = async () => {
+  const handleResetAllPrices = async (passcode) => {
     try {
-      const next = await clearAllPrices(TOURS.map((t) => t.id));
+      const next = await clearAllPrices({ mode: syncMode, passcode });
       if (next !== null) setPricingMap(next);
       return true;
     } catch (err) {
-      showToast(err?.message || 'Could not clear live prices.');
+      showToast(err?.message || 'Could not clear prices.');
       return false;
     }
   };
@@ -193,6 +194,9 @@ export default function App() {
       userName: user.name,
       userEmail: user.email,
     });
+    if (syncMode === 'vercel-cloud') {
+      submitQuoteToCloud(record);
+    }
     setBookings(getBookings(user.id));
     showToast(`Request ${record.id} saved!`);
     return record;
@@ -265,6 +269,8 @@ export default function App() {
       <>
         <AdminPage
           pricingMap={pricingMap}
+          syncMode={syncMode}
+          onRefreshPrices={loadPrices}
           onSaveTourPrice={handleSaveTourPrice}
           onResetAllPrices={handleResetAllPrices}
           onBackToSite={backToSite}

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   ArrowLeft,
   Shield,
@@ -13,33 +13,33 @@ import {
   MapPin,
   X,
   Database,
+  RefreshCw,
 } from 'lucide-react';
-import { signInWithEmailAndPassword, signOut, onAuthStateChanged } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
 import { BRAND } from '../config/brand';
-import { auth, db, isFirebaseConfigured } from '../config/firebase';
 import { TOURS, TOUR_CATEGORIES, formatINR } from '../data/tours';
 import { getDestinationImage } from '../data/images';
 import {
-  isAdminAuthenticated,
-  setAdminAuthenticated,
   countPricedTours,
   getSavedTourPrice,
+  getSavedAdminPasscode,
+  setSavedAdminPasscode,
+  verifyAdminPasscode,
+  fetchCloudQuotes,
 } from '../utils/pricing';
 import { getAllBookingsForAdmin } from '../utils/auth';
 
 export default function AdminPage({
   pricingMap,
+  syncMode,
+  onRefreshPrices,
   onSaveTourPrice,
   onResetAllPrices,
   onBackToSite,
   showToast,
 }) {
-  const [authed, setAuthed] = useState(() =>
-    isFirebaseConfigured ? false : isAdminAuthenticated()
-  );
-  const [email, setEmail] = useState('');
-  const [passcode, setPasscode] = useState('');
+  const [adminPasscode, setAdminPasscode] = useState(() => getSavedAdminPasscode());
+  const [authed, setAuthed] = useState(false);
+  const [passInput, setPassInput] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState('');
   const [activeTab, setActiveTab] = useState('pricing');
@@ -47,32 +47,43 @@ export default function AdminPage({
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
   const [drafts, setDrafts] = useState({});
+  const [savingId, setSavingId] = useState(null);
+  const [cloudQuotes, setCloudQuotes] = useState(null);
 
-  React.useEffect(() => {
-    if (!isFirebaseConfigured || !auth || !db) return undefined;
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (!fbUser) {
-        setAuthed(false);
-        return;
-      }
-      try {
-        const snap = await getDoc(doc(db, 'admins', fbUser.uid));
-        if (snap.exists()) {
-          setAuthed(true);
-          setAuthError('');
-        } else {
-          setAuthed(false);
-          setAuthError('This account is not registered as an admin in Firestore (admins/{uid}).');
-        }
-      } catch {
+  const isCloud = syncMode === 'vercel-cloud';
+
+  // Restore session passcode on mount once syncMode resolves
+  useEffect(() => {
+    const saved = getSavedAdminPasscode();
+    if (!saved) return;
+    verifyAdminPasscode(saved, BRAND.adminPasscode).then((res) => {
+      if (res.ok) {
+        setAdminPasscode(saved);
+        setAuthed(true);
+      } else {
+        setSavedAdminPasscode('');
+        setAdminPasscode('');
         setAuthed(false);
       }
     });
-    return () => unsub();
   }, []);
 
+  // Load quotes from cloud when signed in
+  useEffect(() => {
+    if (!authed || !isCloud || !adminPasscode) {
+      setCloudQuotes(null);
+      return;
+    }
+    fetchCloudQuotes(adminPasscode).then((list) => {
+      if (Array.isArray(list)) setCloudQuotes(list);
+    });
+  }, [authed, isCloud, adminPasscode, activeTab]);
+
   const stats = useMemo(() => countPricedTours(pricingMap, TOURS), [pricingMap]);
-  const inquiries = useMemo(() => getAllBookingsForAdmin(), [activeTab, authed]);
+  const inquiries = useMemo(() => {
+    if (isCloud && Array.isArray(cloudQuotes)) return cloudQuotes;
+    return getAllBookingsForAdmin();
+  }, [isCloud, cloudQuotes, activeTab, authed]);
 
   const filteredTours = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -89,44 +100,32 @@ export default function AdminPage({
   const handleLogin = async (e) => {
     e.preventDefault();
     setAuthError('');
-    if (isFirebaseConfigured && auth && db) {
-      setAuthLoading(true);
-      try {
-        const cred = await signInWithEmailAndPassword(auth, email.trim(), passcode);
-        const snap = await getDoc(doc(db, 'admins', cred.user.uid));
-        if (!snap.exists()) {
-          await signOut(auth);
-          setAuthError('Signed in, but this user does not have an admin entry in Firestore (admins/{uid}).');
-          return;
-        }
-        setAuthed(true);
-        showToast('Signed in to Cloud Firestore Admin');
-      } catch (err) {
-        setAuthError(err?.message || 'Admin sign-in failed.');
-      } finally {
-        setAuthLoading(false);
+    setAuthLoading(true);
+    try {
+      const res = await verifyAdminPasscode(passInput, BRAND.adminPasscode);
+      if (!res.ok) {
+        setAuthError(res.error || 'Incorrect admin passcode.');
+        return;
       }
-      return;
-    }
-
-    if (passcode === BRAND.adminPasscode) {
-      setAdminAuthenticated(true);
+      setSavedAdminPasscode(passInput);
+      setAdminPasscode(passInput);
       setAuthed(true);
-      setAuthError('');
-      showToast('Signed in to Admin Pricing Portal');
-    } else {
-      setAuthError(`Incorrect passcode. Demo passcode is "${BRAND.adminPasscode}".`);
+      setPassInput('');
+      showToast(
+        res.mode === 'vercel-cloud'
+          ? 'Signed in to Vercel Cloud Admin'
+          : 'Signed in to Local Admin Portal'
+      );
+    } finally {
+      setAuthLoading(false);
     }
   };
 
-  const handleSignOut = async () => {
-    if (isFirebaseConfigured && auth) {
-      await signOut(auth);
-    } else {
-      setAdminAuthenticated(false);
-    }
+  const handleSignOut = () => {
+    setSavedAdminPasscode('');
+    setAdminPasscode('');
     setAuthed(false);
-    setPasscode('');
+    setPassInput('');
     showToast('Signed out of Admin portal');
   };
 
@@ -138,29 +137,43 @@ export default function AdminPage({
 
   const handleSave = async (tour) => {
     const val = getInputValue(tour.id).trim();
-    const ok = await onSaveTourPrice(tour.id, val === '' ? null : Number(val));
-    if (!ok) return;
-    setDrafts((prev) => {
-      const next = { ...prev };
-      delete next[tour.id];
-      return next;
-    });
-    showToast(
-      val === ''
-        ? `Cleared price for ${tour.title} (now Contact for Price)`
-        : `Saved ${formatINR(val)} for ${tour.title}`
-    );
+    setSavingId(tour.id);
+    try {
+      const ok = await onSaveTourPrice(
+        tour.id,
+        val === '' ? null : Number(val),
+        adminPasscode
+      );
+      if (!ok) return;
+      setDrafts((prev) => {
+        const next = { ...prev };
+        delete next[tour.id];
+        return next;
+      });
+      showToast(
+        val === ''
+          ? `Cleared price for ${tour.title} (now Contact for Price)`
+          : `Saved ${formatINR(val)} for ${tour.title}`
+      );
+    } finally {
+      setSavingId(null);
+    }
   };
 
   const handleClear = async (tour) => {
-    const ok = await onSaveTourPrice(tour.id, null);
-    if (!ok) return;
-    setDrafts((prev) => {
-      const next = { ...prev };
-      delete next[tour.id];
-      return next;
-    });
-    showToast(`Reset ${tour.title} to Contact for Price`);
+    setSavingId(tour.id);
+    try {
+      const ok = await onSaveTourPrice(tour.id, null, adminPasscode);
+      if (!ok) return;
+      setDrafts((prev) => {
+        const next = { ...prev };
+        delete next[tour.id];
+        return next;
+      });
+      showToast(`Reset ${tour.title} to Contact for Price`);
+    } finally {
+      setSavingId(null);
+    }
   };
 
   const handleResetEverything = async () => {
@@ -169,7 +182,7 @@ export default function AdminPage({
         'Reset ALL tour prices back to blank ("Contact for Price")? This cannot be undone.'
       )
     ) {
-      const ok = await onResetAllPrices();
+      const ok = await onResetAllPrices(adminPasscode);
       if (!ok) return;
       setDrafts({});
       showToast('All prices cleared — site now shows Contact for Price');
@@ -184,9 +197,9 @@ export default function AdminPage({
             <button className="btn btn-outline btn-sm" onClick={onBackToSite}>
               <ArrowLeft size={15} /> Back to Website
             </button>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontWeight: 700 }}>
-              <Shield size={17} color="var(--primary)" /> {BRAND.name} Admin
-            </div>
+            <span className={`admin-status-chip ${isCloud ? 'priced' : 'unpriced'}`}>
+              <Database size={12} /> {isCloud ? 'Vercel Cloud Sync' : 'Local Browser Mode'}
+            </span>
           </div>
         </header>
 
@@ -199,59 +212,24 @@ export default function AdminPage({
               Admin Pricing Portal
             </h1>
             <p style={{ margin: '0 0 1.25rem', color: 'var(--ink-soft)', fontSize: '0.9rem', textAlign: 'center' }}>
-              Set or update the starting price for each tour. Unpriced tours automatically display{' '}
+              Set or update tour starting prices. Unpriced tours automatically show{' '}
               <strong>Contact for Price</strong>.
             </p>
-
-            {!isFirebaseConfigured && (
-              <div className="demo-hint">
-                <span>
-                  <strong>Local demo passcode:</strong> {BRAND.adminPasscode}
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-outline btn-sm"
-                  onClick={() => {
-                    setPasscode(BRAND.adminPasscode);
-                    setAuthError('');
-                  }}
-                >
-                  Fill
-                </button>
-              </div>
-            )}
 
             {authError && <div className="alert-error">{authError}</div>}
 
             <form onSubmit={handleLogin}>
-              {isFirebaseConfigured && (
-                <div className="form-field">
-                  <label htmlFor="admin-email">Admin Email</label>
-                  <input
-                    id="admin-email"
-                    type="email"
-                    autoComplete="email"
-                    className="form-control"
-                    placeholder="admin@yourdomain.com"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                  />
-                </div>
-              )}
               <div className="form-field">
-                <label htmlFor="admin-pass">
-                  {isFirebaseConfigured ? 'Admin Password' : 'Admin Passcode'}
-                </label>
+                <label htmlFor="admin-pass">Admin Passcode</label>
                 <input
                   id="admin-pass"
                   type="password"
                   autoComplete="current-password"
                   className="form-control"
-                  placeholder={isFirebaseConfigured ? 'Enter password' : 'Enter passcode'}
+                  placeholder="Enter admin passcode"
                   required
-                  value={passcode}
-                  onChange={(e) => setPasscode(e.target.value)}
+                  value={passInput}
+                  onChange={(e) => setPassInput(e.target.value)}
                 />
               </div>
               <button
@@ -260,13 +238,13 @@ export default function AdminPage({
                 className="btn btn-primary btn-lg"
                 style={{ width: '100%' }}
               >
-                {authLoading ? 'Signing in…' : 'Unlock Admin Dashboard'}
+                {authLoading ? 'Verifying…' : 'Unlock Admin Dashboard'}
               </button>
             </form>
             <p style={{ fontSize: '0.74rem', color: 'var(--ink-muted)', textAlign: 'center', margin: '0.9rem 0 0' }}>
-              {isFirebaseConfigured
-                ? 'Protected by Firebase Auth & Firestore Security Rules (admins/{uid}).'
-                : 'Running in local browser mode until Firebase env vars are configured.'}
+              {isCloud
+                ? 'Prices sync live to all visitors via Vercel Blob (Mumbai bom1). Change ADMIN_PASSCODE anytime in Vercel Settings.'
+                : 'Running in local browser mode (offline / local dev).'}
             </p>
           </div>
         </div>
@@ -289,16 +267,26 @@ export default function AdminPage({
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
             <span
-              className={`admin-status-chip ${isFirebaseConfigured ? 'priced' : 'unpriced'}`}
+              className={`admin-status-chip ${isCloud ? 'priced' : 'unpriced'}`}
               title={
-                isFirebaseConfigured
-                  ? 'Changes sync live to all visitors via Cloud Firestore'
-                  : 'Add VITE_FIREBASE_* env vars to enable shared cloud database'
+                isCloud
+                  ? 'Changes save directly to Vercel Blob storage and appear on every phone'
+                  : 'Local browser storage only'
               }
             >
-              <Database size={12} />{' '}
-              {isFirebaseConfigured ? 'Firestore Live Sync' : 'Local Browser Mode'}
+              <Database size={12} /> {isCloud ? 'Vercel Cloud Sync (Live)' : 'Local Browser Mode'}
             </span>
+            {isCloud && (
+              <button
+                className="btn btn-outline btn-sm"
+                onClick={async () => {
+                  await onRefreshPrices();
+                  showToast('Synced latest live prices');
+                }}
+              >
+                <RefreshCw size={13} /> Refresh
+              </button>
+            )}
             <button
               className="btn btn-outline btn-sm"
               style={{ color: 'var(--danger)' }}
@@ -326,7 +314,9 @@ export default function AdminPage({
             <strong className="admin-kpi-value" style={{ color: 'var(--success)' }}>
               {stats.priced}
             </strong>
-            <span className="admin-kpi-sub">live on website</span>
+            <span className="admin-kpi-sub">
+              {isCloud ? 'live on all phones' : 'saved in this browser'}
+            </span>
           </div>
           <div className="admin-kpi">
             <span className="admin-kpi-label">Showing “Contact for Price”</span>
@@ -338,7 +328,9 @@ export default function AdminPage({
           <div className="admin-kpi">
             <span className="admin-kpi-label">Customer Quote Requests</span>
             <strong className="admin-kpi-value">{inquiries.length}</strong>
-            <span className="admin-kpi-sub">submitted from site</span>
+            <span className="admin-kpi-sub">
+              {isCloud ? 'synced across devices' : 'submitted from site'}
+            </span>
           </div>
         </div>
 
@@ -390,18 +382,33 @@ export default function AdminPage({
                 const val = getInputValue(tour.id);
                 const isDirty =
                   tour.id in drafts && val !== (saved !== null ? String(saved) : '');
+                const busy = savingId === tour.id;
 
                 return (
                   <div className="admin-single-row" key={tour.id}>
                     <div className="admin-tour-head-left">
-                      <img
-                        src={getDestinationImage(tour.imageKey)}
-                        alt={tour.title}
-                      />
+                      <img src={getDestinationImage(tour.imageKey)} alt={tour.title} />
                       <div>
                         <div className="admin-tour-title">{tour.title}</div>
-                        <div className="admin-tour-meta" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.18rem' }}>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', color: 'var(--primary)', fontWeight: 700 }}>
+                        <div
+                          className="admin-tour-meta"
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '0.5rem',
+                            flexWrap: 'wrap',
+                            marginTop: '0.18rem',
+                          }}
+                        >
+                          <span
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '0.25rem',
+                              color: 'var(--primary)',
+                              fontWeight: 700,
+                            }}
+                          >
                             <MapPin size={12} /> Starts from {tour.startCity}
                           </span>
                           <span>{tour.duration}</span>
@@ -445,15 +452,17 @@ export default function AdminPage({
 
                       <button
                         type="button"
+                        disabled={busy}
                         className={`btn btn-sm ${isDirty ? 'btn-accent' : 'btn-primary'}`}
                         onClick={() => handleSave(tour)}
                       >
-                        Save
+                        {busy ? 'Saving…' : 'Save'}
                       </button>
 
                       {saved !== null && (
                         <button
                           type="button"
+                          disabled={busy}
                           className="icon-btn"
                           style={{ width: 34, height: 34 }}
                           title="Clear price (revert to Contact for Price)"
@@ -489,10 +498,7 @@ export default function AdminPage({
             ) : (
               inquiries.map((inq) => (
                 <div className="trip-card" key={inq.id}>
-                  <img
-                    src={getDestinationImage(inq.imageKey)}
-                    alt={inq.tourTitle}
-                  />
+                  <img src={getDestinationImage(inq.imageKey)} alt={inq.tourTitle} />
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
                       <strong>{inq.tourTitle}</strong>
